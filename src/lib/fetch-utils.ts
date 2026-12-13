@@ -1,6 +1,16 @@
 /** 服务端上游请求工具：超时、重试、安全跳转、JSON 解析 */
 
-import { allowLivePrivate, checkLiveUrlAllowed, checkUpstreamAllowed, runWithSSRFProtection } from './ssrf';
+import {
+  allowLivePrivate,
+  checkLiveUrlAllowed,
+  checkUpstreamAllowed,
+  getUpstreamProxyUrl,
+  runWithSSRFProtection,
+} from './ssrf';
+
+function useCloudflarePublicFetch(): boolean {
+  return globalThis.navigator?.userAgent === 'Cloudflare-Workers' && !getUpstreamProxyUrl();
+}
 
 export interface FetchOptions extends RequestInit {
   timeoutMs?: number;
@@ -110,7 +120,7 @@ export async function fetchWithSafeRedirects(
   // 取交集而非直接用开关：点播路径（allowPrivate=false）不受该开关影响，仍与
   // 修复前一样严格，开关只作用于本来就声明走直播口径的调用方。
   const connectAllowPrivate = allowPrivate && allowLivePrivate();
-  return runWithSSRFProtection({ allowPrivate: connectAllowPrivate }, async () => {
+  const requestChain = async (): Promise<FetchResult> => {
     let current = url;
     // headerTimeout 超时即 abort 内部 controller；外部 signal（调用方死线/客户端断开）链入同一 controller
     const controller = new AbortController();
@@ -140,7 +150,16 @@ export async function fetchWithSafeRedirects(
       current = new URL(location, current).href;
     }
     throw new Error('重定向次数过多');
-  });
+  };
+
+  if (useCloudflarePublicFetch()) {
+    if (connectAllowPrivate) {
+      throw new Error('此 Cloudflare 部署仅支持公网源地址');
+    }
+    // Cloudflare 公网出站代理负责连接时校验；上面的循环仍逐跳校验地址并手动跟随。
+    return requestChain();
+  }
+  return runWithSSRFProtection({ allowPrivate: connectAllowPrivate }, requestChain);
 }
 
 export async function fetchUpstream(url: string, options: FetchOptions = {}): Promise<Response> {
@@ -160,7 +179,7 @@ export async function fetchUpstreamWithMeta(url: string, options: FetchOptions =
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      if (!safeRedirects) {
+      if (!safeRedirects && !useCloudflarePublicFetch()) {
         // 这条快捷路径不经过 fetchWithSafeRedirects 的逐跳预检，原本只靠连接层
         // Agent 兜底。开启出网代理后 ProxyAgent 由代理建立 TCP 连接并解析域名，
         // 连接层校验整层失效，必须在这里补一次应用层校验，否则代理模式下
