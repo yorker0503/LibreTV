@@ -1,5 +1,7 @@
 'use client';
 
+import { normalizeTitle } from './cms-parser';
+
 import type { SearchResponse, SearchStreamEvent, SourceSearchOutcome, VideoDetail, DoubanResponse, BangumiCalendarResponse, AuthStatusResponse, SourceConfig, SearchResultItem, LivePlaylistResponse, LiveEpgResponse, SourceListPayload, QualityProbeItem, QualityProbeResult } from './types';
 
 /**
@@ -16,6 +18,15 @@ export class ApiError extends Error {
 }
 
 const UNAUTHORIZED_EVENT = 'libretv:unauthorized';
+const SEARCH_SOURCE_LIMIT = 50;
+const configuredBatchSize = Number(process.env.NEXT_PUBLIC_SEARCH_BATCH_SIZE);
+const SEARCH_BATCH_SIZE = Number.isInteger(configuredBatchSize) && configuredBatchSize > 0
+  ? Math.min(configuredBatchSize, SEARCH_SOURCE_LIMIT)
+  : SEARCH_SOURCE_LIMIT;
+
+export function isCloudflareSubrequestLimit(error?: string): boolean {
+  return error?.includes('Too many subrequests by single Worker invocation.') === true;
+}
 
 /** 单条测活结果（/api/live/probe，JSON 与 NDJSON 流共用同一结构） */
 export interface LiveProbeResult {
@@ -128,17 +139,63 @@ export const api = {
     filterAdult: boolean,
     opts?: { signal?: AbortSignal; onSource?: (outcome: SourceSearchOutcome) => void }
   ): Promise<SearchResponse> => {
-    const signal = opts?.signal;
-    const onSource = opts?.onSource;
-    if (!onSource) {
+    const { signal, onSource } = opts ?? {};
+    const searchBatch = (batch: SourceConfig[], notify = onSource): Promise<SearchResponse> => {
+      if (notify) return searchStream(wd, batch, filterAdult, notify, signal);
       return request<SearchResponse>('/api/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ wd, sources, filterAdult }),
+        body: JSON.stringify({ wd, sources: batch, filterAdult }),
         signal,
       });
+    };
+
+    const selected = sources.slice(0, SEARCH_SOURCE_LIMIT);
+    if (selected.length === 0) return searchBatch([]);
+    const batches: SourceConfig[][] = [];
+    for (let start = 0; start < selected.length; start += SEARCH_BATCH_SIZE) {
+      batches.push(selected.slice(start, start + SEARCH_BATCH_SIZE));
     }
-    return searchStream(wd, sources, filterAdult, onSource, signal);
+
+    const results = (await Promise.all(batches.map(async (batch) => {
+      if (batch.length === 1) return [await searchBatch(batch)];
+      // 子请求额度用尽时，只重试受影响的源，并在重试结束后更新测活状态。
+      const notify = onSource && ((outcome: SourceSearchOutcome) => {
+        if (!isCloudflareSubrequestLimit(outcome.error)) onSource(outcome);
+      });
+      const result = await searchBatch(batch, notify);
+      const limitedKeys = new Set(
+        result.failures.filter((failure) => isCloudflareSubrequestLimit(failure.error)).map((failure) => failure.sourceKey)
+      );
+      if (limitedKeys.size === 0) return [result];
+
+      const retried = await Promise.all(
+        batch.filter((source) => limitedKeys.has(source.key)).map((source) => searchBatch([source]))
+      );
+      return [
+        { list: result.list, failures: result.failures.filter((failure) => !limitedKeys.has(failure.sourceKey)) },
+        ...retried,
+      ];
+    }))).flat();
+    if (results.length === 1) return results[0];
+
+    const seen = new Set<string>();
+    const list = results.flatMap((result) => result.list).filter((item) => {
+      const key = item.sourceKey + '_' + item.vodId;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    // 多批合并时沿用服务端排序，精确命中始终排在前面。
+    const exact = normalizeTitle(wd.trim());
+    list.sort((a, b) => {
+      const aExact = normalizeTitle(a.name || '') === exact ? 0 : 1;
+      const bExact = normalizeTitle(b.name || '') === exact ? 0 : 1;
+      return aExact - bExact
+        || (a.name || '').localeCompare(b.name || '', 'zh-Hans-CN')
+        || (a.sourceName || '').localeCompare(b.sourceName || '', 'zh-Hans-CN');
+    });
+    return { list, failures: results.flatMap((result) => result.failures) };
   },
 
   detail: (id: string, source: SourceConfig, signal?: AbortSignal) => {
