@@ -8,7 +8,7 @@ import {
   runWithSSRFProtection,
 } from './ssrf';
 
-function useCloudflarePublicFetch(): boolean {
+function canUseCloudflarePublicFetch(): boolean {
   return globalThis.navigator?.userAgent === 'Cloudflare-Workers' && !getUpstreamProxyUrl();
 }
 
@@ -152,7 +152,7 @@ export async function fetchWithSafeRedirects(
     throw new Error('重定向次数过多');
   };
 
-  if (useCloudflarePublicFetch()) {
+  if (canUseCloudflarePublicFetch()) {
     if (connectAllowPrivate) {
       throw new Error('此 Cloudflare 部署仅支持公网源地址');
     }
@@ -179,7 +179,7 @@ export async function fetchUpstreamWithMeta(url: string, options: FetchOptions =
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      if (!safeRedirects && !useCloudflarePublicFetch()) {
+      if (!safeRedirects && !canUseCloudflarePublicFetch()) {
         // 这条快捷路径不经过 fetchWithSafeRedirects 的逐跳预检，原本只靠连接层
         // Agent 兜底。开启出网代理后 ProxyAgent 由代理建立 TCP 连接并解析域名，
         // 连接层校验整层失效，必须在这里补一次应用层校验，否则代理模式下
