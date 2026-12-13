@@ -4,6 +4,7 @@ import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import type { QualityEntry, SourceConfig, LiveSourceConfig, SourceSearchOutcome } from './types';
 import { normalizeDoubanCategories, type DoubanCategory } from './douban-categories';
+import { isCloudflareSubrequestLimit } from './client-api';
 import { migrateSkipMarks, type SkipMark, type SkipSegment } from './skip-marks';
 import { isQualityEntryFresh, mergeQualityEntries, qualityKey } from './quality';
 import { clearLiveProbeResultsDb, loadLiveProbeResults, saveLiveProbeResults } from './db';
@@ -207,6 +208,11 @@ export interface SourceHealthEntry {
   /** 阶梯用尽后的长期停用：不设到期时间，只能由用户手动恢复 */
   permanent?: boolean;
   timestamp: number;
+}
+
+function isCloudflareRequestFailure(error?: string): boolean {
+  return isCloudflareSubrequestLimit(error)
+    || error?.includes('ERR_OPTION_NOT_IMPLEMENTED The options.ALPNProtocols option is not implemented') === true;
 }
 
 interface AppState extends AppSettings {
@@ -733,10 +739,14 @@ export const useAppStore = create<AppState>()(
         const health: Record<string, SourceHealthEntry> = {};
         // 顺带清理陈旧条目：超过 7 天没再参与过搜索的源，其惩罚等级一并作废
         for (const [key, e] of Object.entries(get().sourceHealth)) {
-          if (now - e.timestamp < 7 * 24 * 60 * 60 * 1000) health[key] = e;
+          if (now - e.timestamp < 7 * 24 * 60 * 60 * 1000 && !isCloudflareRequestFailure(e.error)) {
+            health[key] = e;
+          }
         }
         const events: SourceDisableEvent[] = [];
         for (const o of outcomes) {
+          // 部署环境拒绝请求时，不计入源站的连续失败次数。
+          if (isCloudflareRequestFailure(o.error)) continue;
           const prev = health[o.sourceKey];
           // 停用期已过 → 上一次的连续失败已被「停用 + 恢复」打断，重新从 1 开始累计
           const interrupted = !!prev?.disabledUntil && prev.disabledUntil <= now;
@@ -1045,7 +1055,7 @@ export function isSourceDisabled(
   now = Date.now()
 ): boolean {
   const e = state.sourceHealth[key];
-  if (!e) return false;
+  if (!e || isCloudflareRequestFailure(e.error)) return false;
   return e.permanent === true || (!!e.disabledUntil && e.disabledUntil > now);
 }
 
