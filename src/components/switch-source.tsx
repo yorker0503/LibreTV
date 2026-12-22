@@ -41,12 +41,14 @@ export function SwitchSourceModal({
   currentSourceKey,
   currentVodId,
   currentIndex,
+  getPosition,
   onClose,
 }: {
   currentTitle: string;
   currentSourceKey: string;
   currentVodId: string;
   currentIndex: number;
+  getPosition?: () => number;
   onClose: () => void;
 }) {
   const store = useAppStore();
@@ -245,17 +247,21 @@ export function SwitchSourceModal({
       toast('该源无可用播放资源', 'warning');
       return;
     }
-    const targetIndex = currentIndex < c.episodes ? currentIndex : 0;
+    if (currentIndex >= c.episodes) {
+      toast('这个源没有当前集，请选择其他播放源', 'warning');
+      return;
+    }
+    const position = Math.floor(getPosition?.() ?? 0);
     onClose(); // 先关闭面板，避免路由参数变化后弹窗残留旧数据
     router.push(
       buildWatchUrl({
         sourceKey: c.source.key,
         vodId: c.result.vodId,
-        index: targetIndex,
+        index: currentIndex,
         title: c.result.name || currentTitle,
         sourceUrl: c.source.url,
         detail: c.source.detail,
-      })
+      }) + (position > 0 ? `&position=${position}` : '')
     );
   };
 
