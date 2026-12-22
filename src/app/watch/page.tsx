@@ -195,11 +195,18 @@ function WatchContent() {
   const handleProgress = useCallback(
     (position: number, duration: number) => {
       if (vodId) {
-        saveProgress(sourceKey, vodId, currentIndex, position, duration).catch(() => {});
+        saveProgress(sourceKey, vodId, currentIndex, position, duration).then(() => {
+          // 换源进度只用于首次定位。写入新源后刷新页面应从最新进度继续。
+          if (position < 1 || !duration || !searchParams.has('position')) return;
+          const url = new URL(window.location.href);
+          if (url.pathname !== '/watch' || url.searchParams.toString() !== searchParams.toString()) return;
+          url.searchParams.delete('position');
+          window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+        }).catch(() => {});
         updateHistoryProgress(sourceKey, vodId || currentUrl, position, duration).catch(() => {});
       }
     },
-    [sourceKey, vodId, currentIndex, currentUrl]
+    [sourceKey, vodId, currentIndex, currentUrl, searchParams]
   );
 
   // 自动连播的 800ms 延迟切集要在卸载时取消，避免离开页面后跳转
@@ -331,6 +338,7 @@ function WatchContent() {
             <div ref={playerFrameRef} className="aspect-video bg-black rounded-lg overflow-hidden">
               {currentUrl ? (
                 <PlayerShell
+                  key={`${sourceKey}:${vodId}`}
                   url={currentUrl}
                   title={videoTitle}
                   adFilter={store.adFilter}
@@ -349,6 +357,10 @@ function WatchContent() {
                   getRestorePosition={getRestorePosition}
                   onTimeUpdate={handleProgress}
                   onPause={handleProgress}
+                  onRequestSwitchSource={(reason) => {
+                    toast(reason, 'warning');
+                    setSwitchOpen(true);
+                  }}
                   onEnded={handleEnded}
                   hasPrevEpisode={currentIndex > 0}
                   hasNextEpisode={episodes.length > 0 && currentIndex < episodes.length - 1}
@@ -488,6 +500,7 @@ function WatchContent() {
 
       {switchOpen && (
         <SwitchSourceModal
+          getPosition={() => playerApiRef.current?.getCurrentTime() ?? 0}
           currentTitle={videoTitle}
           currentSourceKey={sourceKey}
           currentVodId={vodId}
