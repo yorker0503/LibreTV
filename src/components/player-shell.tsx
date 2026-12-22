@@ -15,6 +15,7 @@ import { CONTROL_SHOW_CLASS, syncMiniProgressBar } from '@/lib/mini-progress-bar
 import { loadCacheSettings } from '@/lib/video-cache';
 import { formatTime } from '@/lib/utils';
 import { prefersTouchPointer } from '@/lib/touch-pointer';
+import { attachVideoZoom, needsWebFullscreen } from './video-zoom';
 import {
   findActiveSegment,
   findCrossedEnding,
@@ -552,6 +553,7 @@ export function PlayerShell({
     // 触屏没有 hover，自动隐藏会让按钮来不及点（issue #937）：改为常驻，
     // 由「点按视频 toggle」收起。CONTROL_HIDE_TIME 是 static，创建后修改立即生效。
     const touchPointer = prefersTouchPointer();
+    const webOnly = needsWebFullscreen();
     Artplayer.CONTROL_HIDE_TIME = touchPointer ? TOUCH_CONTROL_HIDE_MS : DESKTOP_CONTROL_HIDE_MS;
 
     // 初始化每集状态
@@ -579,7 +581,7 @@ export function PlayerShell({
       setting: true,
       playbackRate: true,
       aspectRatio: true,
-      fullscreen: true,
+      fullscreen: !webOnly,
       fullscreenWeb: true,
       // 恒传 true，不跟设置项走：库的 miniProgressBar 插件只在构造时注册、运行时不可换，
       // 而它正是「控制栏显示时摘掉 art-mini-progress-bar」的唯一维护者。设置项只负责
@@ -902,7 +904,9 @@ export function PlayerShell({
           current.toggle(); showHint('播放/暂停'); e.preventDefault();
           break;
         case 'f': case 'F':
-          current.fullscreen = !current.fullscreen; e.preventDefault();
+          if (webOnly || current.fullscreenWeb) current.fullscreenWeb = !current.fullscreenWeb;
+          else current.fullscreen = !current.fullscreen;
+          e.preventDefault();
           break;
         // 标记类快捷键一律要求 Shift：这几键会直接写盘并影响整部剧，
         // 单键太容易误触（误记片头 = 之后每集都被跳过一大段）
@@ -951,7 +955,7 @@ export function PlayerShell({
     let longPressTimer: ReturnType<typeof setTimeout> | null = null;
     let isLongPress = false;
     let originalRate = 1.0;
-    const el = containerRef.current;
+    const el = art.template.$player;
 
     // 全屏时播放器覆盖整个视口，无法依赖 mouseleave 判断“移出播放器”。
     // 改为按鼠标活动计时：停止移动后快速收起控制栏，移动时立即显示。
@@ -978,7 +982,7 @@ export function PlayerShell({
     }
 
     const onTouchStart = (e: TouchEvent) => {
-      if (art.video?.paused) return;
+      if (art.video?.paused || e.touches.length !== 1) return;
       // 已有触控在处理时忽略新手指：否则第二指会把 originalRate 捕获成 3.0，
       // 松手后倍速永久卡在 3x；旧定时器句柄也会被覆盖成无法清除的幽灵触发
       if (isLongPress || longPressTimer) return;
@@ -1006,6 +1010,7 @@ export function PlayerShell({
     // ArtPlayer 的 contextmenu 组件只在桌面端初始化（移动端构造函数里跳过 init），
     // 长按倍速因而会连带呼出系统原生菜单/气泡。播放器表面没有可用的原生菜单，统一抑制
     const onContextMenu = (e: Event) => e.preventDefault();
+    const detachZoom = attachVideoZoom(art, onTouchEnd);
     el?.addEventListener('touchstart', onTouchStart, { passive: false });
     el?.addEventListener('touchend', onTouchEnd);
     el?.addEventListener('touchcancel', onTouchEnd);
@@ -1022,6 +1027,7 @@ export function PlayerShell({
 
     return () => {
       clearInterval(watchdog);
+      detachZoom();
       failureRef.current = null;
       // 卸载前刷一次最终进度，避免丢失最后几秒。
       // 已自然播完的集数不回写，避免覆盖 onEnded 里清除的「已看完」记录
