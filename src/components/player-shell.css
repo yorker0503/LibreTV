@@ -1,0 +1,5 @@
+/* 控件收起时只压缩可见轨道，保留底边位置和外层拖动区域。 */
+.art-video-player.art-mini-progress-bar:not(.art-control-show) .art-control-progress-inner {
+  transform-origin: center bottom;
+  transform: scaleY(0.5);
+}

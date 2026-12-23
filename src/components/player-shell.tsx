@@ -17,6 +17,7 @@ import { loadCacheSettings } from '@/lib/video-cache';
 import { formatTime } from '@/lib/utils';
 import { prefersTouchPointer } from '@/lib/touch-pointer';
 import { attachVideoZoom, needsWebFullscreen } from './video-zoom';
+import './player-shell.css';
 import {
   findActiveSegment,
   findCrossedEnding,
@@ -76,7 +77,7 @@ interface PlayerShellProps {
    */
   volumeBoost: boolean;
   /**
-   * 底部细进度条（默认 true）：控制栏收起后是否在画面底边常驻一条 3px 进度线。
+   * 底部细进度条（默认 true）：控制栏收起后是否在画面底边保留半高的进度线。
    * 关闭后收起即完全隐藏。类名同步见 lib/mini-progress-bar.ts。
    */
   miniProgressBar?: boolean;
