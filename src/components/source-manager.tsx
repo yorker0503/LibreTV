@@ -600,7 +600,7 @@ function PlaybackPanel() {
         />
         <ToggleRow
           label="底部细进度条"
-          description="控制栏收起后，在画面底边保留一条半高的进度线。关闭后，进度条会随控制栏一起隐藏。"
+          description="控制栏收起后，普通播放和全屏播放都在画面底边保留 1.5px 的进度线。关闭后，进度条会随控制栏一起隐藏。"
           checked={store.miniProgressBar}
           onChange={(v) => store.updateSettings({ miniProgressBar: v })}
         />
