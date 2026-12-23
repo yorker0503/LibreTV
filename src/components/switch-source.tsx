@@ -14,9 +14,10 @@ import { EmptyState, LoadingState } from './states';
 import { useFocusTrap } from './use-focus-trap';
 import { QualityBadge } from './quality-badge';
 import { useQualityProbe } from './use-quality-probe';
+import { checkPlaylist, observeFailures, playbackFailures, type PlaylistCheck } from './playback-health';
 
 /**
- * 换源面板：跨源按标题搜索 → 匹配同名/同前缀资源 → 并发测速（详情接口耗时）→ 按速度排序展示。
+ * 换源面板：先获取集数，再检查本集的播放清单。实际播放失败优先于清单、画质和接口耗时。
  * 切换时保留当前集数索引（旧版 switchToResource 逻辑的去 DOM 化重写）。
  */
 
@@ -26,12 +27,14 @@ interface Candidate {
   ms?: number;
   ok?: boolean;
   episodes?: number;
+  episodeUrl?: string;
   /** 测速失败原因：失败源点开后至少能知道是超时、还是源站直接拒绝 */
   error?: string;
 }
 
 /** 候选条目的稳定标识：选中态必须绑它，绑数组下标会在测速结果重排后指错源 */
 const candidateKey = (c: Candidate) => `${c.source.key}_${c.result.vodId}`;
+const episodeKey = (c: Candidate, index: number) => `${c.source.key}:${c.result.vodId}:${index}`;
 
 const isCurrentCandidate = (c: Candidate, sourceKey: string, vodId: string) =>
   c.source.key === sourceKey && String(c.result.vodId) === String(vodId);
@@ -55,6 +58,8 @@ export function SwitchSourceModal({
   const router = useRouter();
   const { toast } = useToast();
   const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [checks, setChecks] = useState<Record<string, PlaylistCheck>>({});
+  const [failures, setFailures] = useState(playbackFailures);
   const [phase, setPhase] = useState<'searching' | 'testing' | 'done'>('searching');
   /** 封面加载失败记录（按卡片 key）；失败后降级为占位图标，避免破图 */
   const [imgFailed, setImgFailed] = useState<Record<string, boolean>>({});
@@ -71,6 +76,19 @@ export function SwitchSourceModal({
 
   // 打开时把焦点移入弹窗、Tab 圈闭在弹窗内、关闭后归还焦点
   useFocusTrap(true, panelRef);
+
+  useEffect(() => {
+    const refresh = () => setFailures(playbackFailures());
+    refresh();
+    return observeFailures(refresh);
+  }, []);
+
+  useEffect(() => {
+    if (!failures.length) return;
+    const expiry = Math.min(...failures.map((f) => f.until));
+    const timer = setTimeout(() => setFailures(playbackFailures()), Math.max(0, expiry - Date.now()));
+    return () => clearTimeout(timer);
+  }, [failures]);
 
   const sources = useMemo(() => {
     // selectedKeys 可能含历史残留的重复 key：按 key 去重，避免同源重复搜索/测速与 React key 撞车
@@ -109,6 +127,8 @@ export function SwitchSourceModal({
     (async () => {
       // 1) 并行搜索所有选中源
       setPhase('searching');
+      setChecks({});
+      setSelectedKey('');
       try {
         const { list } = await api.search(currentTitle, sources, store.yellowFilter, { signal: controller.signal });
         if (cancelled) return;
@@ -120,6 +140,14 @@ export function SwitchSourceModal({
         const matched: Candidate[] = [];
         for (const s of sources) {
           const hits = list.filter((r) => r.sourceKey === s.key);
+          // 当前源可能有多个同名条目，必须对应实际播放的影片 ID。
+          if (s.key === currentSourceKey && currentVodId) {
+            const current = hits.find((r) => String(r.vodId) === String(currentVodId));
+            matched.push({ source: s, result: current ?? {
+              sourceKey: s.key, sourceName: s.name, vodId: currentVodId, name: title, sourceUrl: s.url,
+            } });
+            continue;
+          }
           const exact =
             hits.find((r) => (r.name || '').trim() === title) ??
             hits.find((r) => (r.name || '').trim().startsWith(title));
@@ -135,6 +163,7 @@ export function SwitchSourceModal({
             c.ok = r.ok;
             c.ms = r.ms;
             c.episodes = r.detail?.episodes.length ?? 0;
+            c.episodeUrl = r.detail?.episodes[currentIndex];
             c.error = r.ok ? undefined : r.error;
           })
         );
@@ -158,7 +187,27 @@ export function SwitchSourceModal({
       retestAbortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentTitle, store.yellowFilter]);
+  }, [currentTitle, currentSourceKey, currentVodId, currentIndex, store.yellowFilter]);
+
+  // 最多同时检查两个候选，打开面板时先展示资源，关闭后立即取消未完成的请求。
+  useEffect(() => {
+    if (phase !== 'done') return;
+    const controller = new AbortController();
+    const pending = candidates.filter((c) => c.episodeUrl &&
+      !failures.some((f) => f.key === episodeKey(c, currentIndex)));
+    const run = async () => {
+      while (!controller.signal.aborted && pending.length) {
+        const c = pending.shift();
+        if (!c?.episodeUrl) continue;
+        const check = await checkPlaylist(c.episodeUrl, controller.signal);
+        if (controller.signal.aborted) return;
+        setChecks((prev) => ({ ...prev, [candidateKey(c)]: check }));
+      }
+    };
+    void run();
+    void run();
+    return () => controller.abort();
+  }, [phase, candidates, currentIndex, failures]);
 
   const { qualities, probing, progress, probe, retry } = useQualityProbe(sources);
 
@@ -170,14 +219,26 @@ export function SwitchSourceModal({
     if (targets.length > 0) probe(targets);
   }, [phase, candidates, probe]);
 
-  const sorted = useMemo(() => [...candidates].sort((a, b) => {
+  const sorted = useMemo(() => candidates.map((c) => {
+    const failure = failures.find((f) => f.key === episodeKey(c, currentIndex));
+    const check = checks[candidateKey(c)];
+    const missing = !c.ok || !c.episodeUrl;
+    const status = failure ? 'recent' : missing ? 'missing' : check?.status ?? 'checking';
+    const label = failure?.message ?? (!c.ok ? '详情加载失败' : !c.episodeUrl ? '没有当前集' :
+      check?.label ?? '正在检测本集清单…');
+    const rank = missing ? 4 : failure ? 3 : status === 'ready' ? 0 : status === 'failed' ? 2 : 1;
+    return { ...c, status, label, rank };
+  }).sort((a, b) => {
     const aCurrent = isCurrentCandidate(a, currentSourceKey, currentVodId);
     const bCurrent = isCurrentCandidate(b, currentSourceKey, currentVodId);
     if (aCurrent !== bCurrent) return aCurrent ? -1 : 1;
+    if (a.rank !== b.rank) return a.rank - b.rank;
     const msA = a.ok ? a.ms ?? 99_999 : 99_999;
     const msB = b.ok ? b.ms ?? 99_999 : 99_999;
     return msA - msB;
-  }), [candidates, currentSourceKey, currentVodId]);
+  }), [candidates, checks, failures, currentIndex, currentSourceKey, currentVodId]);
+  const failedCount = sorted.filter((c) => c.status === 'recent').length;
+  const readyCount = sorted.filter((c) => c.status === 'ready').length;
 
   /**
    * 面板展示的源：优先用户点过的那个；还没点过时先落到「第一个可切换的源」——
@@ -185,7 +246,7 @@ export function SwitchSourceModal({
    */
   const selected =
     sorted.find((c) => candidateKey(c) === selectedKey) ??
-    sorted.find((c) => !isCurrentCandidate(c, currentSourceKey, currentVodId) && c.ok) ??
+    sorted.find((c) => !isCurrentCandidate(c, currentSourceKey, currentVodId) && c.episodeUrl) ??
     sorted[0];
   const selectedCandidateKey = selected ? candidateKey(selected) : '';
 
@@ -228,7 +289,8 @@ export function SwitchSourceModal({
       setCandidates((prev) =>
         prev.map((x) =>
           candidateKey(x) === key
-            ? { ...x, ok: r.ok, ms: r.ms, episodes: r.detail?.episodes.length ?? 0, error: r.ok ? undefined : r.error }
+            ? { ...x, ok: r.ok, ms: r.ms, episodes: r.detail?.episodes.length ?? 0,
+                episodeUrl: r.detail?.episodes[currentIndex], error: r.ok ? undefined : r.error }
             : x
         )
       );
@@ -291,9 +353,14 @@ export function SwitchSourceModal({
               {phase === 'searching'
                 ? '正在搜索各资源...'
                 : phase === 'testing'
-                  ? '正在测试各资源速率...'
-                  : `共 ${sorted.length} 个来源 · ${sorted.filter((c) => c.ok).length} 个可用`}
+                  ? '正在获取本集信息…'
+                  : `共 ${sorted.length} 个来源 · ${readyCount} 个清单正常${sorted.some((c) => c.status === 'checking') ? ' · 检测中…' : ''}`}
             </p>
+            {phase === 'done' && failedCount > 0 && (
+              <p className="mt-0.5 text-xs text-danger">
+                红点表示本集近期播放失败（{failedCount} 个），保留 10 分钟
+              </p>
+            )}
             {phase === 'done' && progress.total > 0 && (
               <p className="text-xs text-faint tabular-nums mt-0.5">
                 {progress.done < progress.total
@@ -315,7 +382,7 @@ export function SwitchSourceModal({
         {/* 内容区独占剩余高度并自己滚动：标题与拖拽条始终可见，不随内容滚走 */}
         <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden scrollbar-thin">
         {phase !== 'done' ? (
-          <LoadingState label={phase === 'searching' ? '搜索各资源中...' : '测速中...'} />
+          <LoadingState label={phase === 'searching' ? '搜索各资源中...' : '获取本集信息…'} />
         ) : sorted.length === 0 ? (
           <EmptyState variant="plain" title="其他点播源未找到同名资源" />
         ) : (
@@ -350,17 +417,16 @@ export function SwitchSourceModal({
                       <span className="max-w-[8rem] truncate font-medium">{c.source.name}</span>
                       {isCurrent && <span className="text-[10px] opacity-80">当前</span>}
                       {qLabel && <span className="text-[10px] tabular-nums opacity-70">{qLabel}</span>}
-                      {c.ok ? (
-                        <span
-                          className={cn(
-                            'w-1.5 h-1.5 rounded-full shrink-0',
-                            (c.ms ?? 0) > 2000 ? 'bg-warning-solid' : 'bg-success-solid'
-                          )}
-                          title={`${c.ms}ms`}
-                        />
-                      ) : (
-                        <span className="text-[10px] text-danger">失败</span>
-                      )}
+                      <span
+                        role="img"
+                        aria-label={c.status === 'recent' ? '近期播放失败' : c.label}
+                        title={c.label}
+                        className={cn(
+                          'w-2 h-2 rounded-full shrink-0',
+                          c.status === 'recent' ? 'bg-danger-solid' : c.status === 'ready' ? 'bg-success-solid' :
+                          c.status === 'failed' || c.status === 'missing' ? 'bg-warning-solid' : 'bg-current opacity-50'
+                        )}
+                      />
                     </button>
                   );
                 })}
@@ -406,19 +472,16 @@ export function SwitchSourceModal({
                       </h3>
                       <QualityBadge entry={qualities[qKey]} loading={probing[qKey]} onRetry={() => retry([c.result])} />
                       {isCurrent && (
-                        <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-accent/15 text-accent">播放中</span>
+                        <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-accent/15 text-accent">当前源</span>
                       )}
                     </div>
+                    <p className={cn('mt-1 text-xs leading-relaxed', c.status === 'recent' ? 'text-danger' :
+                      c.status === 'ready' ? 'text-success' : 'text-muted')}>{c.label}</p>
                     <div className="mt-2 grid grid-cols-2 gap-2 sm:max-w-[16rem]">
                       <div className="rounded-md bg-chip px-2 py-1.5">
-                        <div className="text-[10px] text-faint">速度</div>
-                        <div
-                          className={cn(
-                            'text-xs font-medium tabular-nums',
-                            !c.ok ? 'text-danger' : (c.ms ?? 0) > 2000 ? 'text-warning' : 'text-success'
-                          )}
-                        >
-                          {c.ok ? `${c.ms}ms` : '不可用'}
+                        <div className="text-[10px] text-faint">详情响应</div>
+                        <div className="text-xs font-medium tabular-nums text-content">
+                          {c.ok ? `${c.ms}ms` : '失败'}
                         </div>
                       </div>
                       <div className="rounded-md bg-chip px-2 py-1.5">
@@ -430,14 +493,12 @@ export function SwitchSourceModal({
                     </div>
                     <div className="mt-2.5 flex flex-wrap items-center gap-2">
                       {isCurrent ? (
-                        <span className="text-xs text-accent">当前正在播放</span>
+                        <button type="button" className="btn-ghost btn-sm" onClick={onClose}>返回播放器</button>
                       ) : (
                         <>
-                          <button type="button" className="btn-primary btn-sm" disabled={!c.episodes} onClick={() => switchTo(c)}>
-                            切换到此源
+                          <button type="button" className="btn-primary btn-sm" disabled={!c.episodeUrl} onClick={() => switchTo(c)}>
+                            {c.status === 'recent' ? '仍要尝试此源' : '切换到此源'}
                           </button>
-                          {/* 测速失败但拿得到集数：允许点。详情接口偶发超时很常见，别把能播的源挡在外面 */}
-                          {!c.ok && !!c.episodes && <span className="text-xs text-warning">测速未通过，仍可尝试</span>}
                         </>
                       )}
                       {!c.ok && (

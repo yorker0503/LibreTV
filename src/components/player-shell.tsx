@@ -4,7 +4,8 @@ import { useEffect, useRef, useState } from 'react';
 import Artplayer from 'artplayer';
 import Hls, { type HlsConfig } from 'hls.js';
 
-import { PlaybackRecovery, describeHlsError } from '@/lib/playback-recovery';
+import { PlaybackRecovery } from '@/lib/playback-recovery';
+import { decideRecovery, playbackMessage, routeError, updatePlaybackFailure } from './playback-health';
 import { createHlsLoader } from '@/lib/hls-loader';
 import {
   getVideoPrefetcher,
@@ -181,6 +182,7 @@ export function PlayerShell({
   // 每条播放链路只恢复一次。重试时保留最后有效进度，避免换流时的 0 覆盖记录。
   const restoredRef = useRef(false);
   const positionRef = useRef(0);
+  const pendingPositionRef = useRef(0);
   const failureRef = useRef<((type: string, detail: string) => void) | null>(null);
   const retryingRef = useRef(false);
   const healthySinceRef = useRef<number | null>(null);
@@ -193,6 +195,7 @@ export function PlayerShell({
   const lastPrefetchEnsureRef = useRef(0);
   // setupHls 可能改走代理形式，video:error 重试要用最近一次的地址
   const currentMediaUrlRef = useRef(url);
+  const directErrorRef = useRef('');
   // 本集的恢复策略实例：跨直连/代理两级重建共享计数
   const recoveryRef = useRef<PlaybackRecovery | null>(null);
   // 自然播完标记，卸载时不回写进度（避免覆盖「已看完」记录）
@@ -231,7 +234,8 @@ export function PlayerShell({
       maxBufferHole: 0.5,
       fragLoadingMaxRetry: 2,
       fragLoadingRetryDelay: 1000,
-      manifestLoadingMaxRetry: 2,
+      // 外层已负责直连转代理和退避，避免每次重建都先重复下载失败的清单。
+      manifestLoadingMaxRetry: 0,
       manifestLoadingRetryDelay: 1000,
       startLevel: -1,
       abrEwmaDefaultEstimate: 500_000,
@@ -373,6 +377,13 @@ export function PlayerShell({
     restoreCleanupRef.current = null;
     let restoreInFlight = false;
     let active = true;
+    // 新来源可能在读到时长前就失败。提前取回进度，让连续换源也能带上原时间点。
+    const savedPosition = Promise.resolve().then(() =>
+      restoreOverrideRef.current ?? propsRef.current.getRestorePosition?.() ?? 0
+    ).catch(() => 0);
+    void savedPosition.then((value) => {
+      if (active && !restoredRef.current && Number.isFinite(value) && value > 0) pendingPositionRef.current = value;
+    });
     const restoreAndStart = async () => {
       if (!active || restoredRef.current || restoreInFlight || retryingRef.current) return;
 
@@ -385,7 +396,7 @@ export function PlayerShell({
       try {
         // 同集重建（广告过滤开关）时用当前播放头，不用 DB/URL 里的旧位置
         const override = restoreOverrideRef.current;
-        const saved = override ?? (await Promise.resolve(propsRef.current.getRestorePosition?.()).catch(() => 0)) ?? 0;
+        const saved = override ?? await savedPosition;
         if (!active || retryingRef.current) return;
         if (override !== null) restoreOverrideRef.current = null;
         const currentDuration = artRef.current?.duration || video.duration || duration;
@@ -397,6 +408,7 @@ export function PlayerShell({
           showHint(`已从 ${formatTime(saved)} 继续播放`);
         }
         restoredRef.current = true;
+        pendingPositionRef.current = 0;
         restoreCleanupRef.current?.();
         restoreCleanupRef.current = null;
         if (!isNativeMediaUrl(mediaUrl)) ensurePrefetch(mediaUrl, prefetchAnchor);
@@ -416,6 +428,21 @@ export function PlayerShell({
       restoreEvents.forEach((event) => video.removeEventListener(event, onRestoreEvent));
     };
     return () => { void restoreAndStart(); };
+  };
+
+  const reportFailure = (message: string, authError = false) => {
+    const art = artRef.current;
+    if (art) art.loading.show = false;
+    if (art?.fullscreenWeb) art.fullscreenWeb = false;
+    if (art?.fullscreen) art.fullscreen = false;
+    if (navigator.onLine === false) {
+      setError('网络已断开，连接后请重试');
+      return;
+    }
+    setError(message);
+    if (authError) return;
+    updatePlaybackFailure(propsRef.current.episodeKey, message);
+    propsRef.current.onRequestSwitchSource?.(message);
   };
 
   /**
@@ -470,11 +497,12 @@ export function PlayerShell({
       mediaHealthyRef.current = true;
     });
 
-    const fail = (type: string, detail: string) => {
+    const proxy = mediaUrl.startsWith('/api/proxy');
+    const fail = (type: string, detail: string, status = 0) => {
       if (hlsRef.current !== hls || retryingRef.current || endedRef.current) return;
       const recovery = recoveryRef.current;
       if (!recovery) return;
-      const decision = recovery.onFatal(type, detail);
+      const decision = decideRecovery(recovery, type, detail, proxy, status);
       if (decision.action === 'ignore') return;
       retryingRef.current = true;
       const time = restoredRef.current && video.currentTime > 0 ? video.currentTime : positionRef.current;
@@ -487,17 +515,17 @@ export function PlayerShell({
       getNextEpisodePrefetcher().stop();
       hls.stopLoad();
       video.pause();
-      console.warn('[播放恢复]', { detail, position: Math.floor(time), action: decision.action, proxy: mediaUrl.startsWith('/api/proxy') });
+      console.warn('[播放恢复]', { detail, status, position: Math.floor(time), action: decision.action, proxy });
       if (decision.action === 'switch-source') {
-        const message = `${describeHlsError(type, detail)}：${decision.reason}`;
-        setError(message);
-        propsRef.current.onRequestSwitchSource?.(message);
+        const message = playbackMessage(type, detail, status, proxy, directErrorRef.current, decision.reason);
+        reportFailure(message, proxy && status === 401);
         return;
       }
       // hls.js 已在分片层重试过，遇到致命分片错误或长时间卡顿直接换链路。
       const useProxy = decision.action === 'retry' && allowProxyFallback &&
-        !mediaUrl.startsWith('/api/proxy') && (decision.attempt >= 2 || detail.startsWith('manifest') ||
+        !proxy && (decision.attempt >= 2 || detail.startsWith('manifest') || detail.startsWith('levelLoad') ||
           detail.startsWith('fragLoad') || detail === 'bufferStalledError');
+      if (useProxy) directErrorRef.current = routeError(detail, status);
       const next = useProxy ? `/api/proxy?url=${encodeURIComponent(mediaUrl)}` : mediaUrl;
       const delay = decision.action === 'retry' ? decision.delayMs : 800;
       showHint(useProxy ? '直连失败，改用代理重试...' : `${decision.reason}（第 ${decision.attempt} 次）...`);
@@ -508,7 +536,7 @@ export function PlayerShell({
     };
     failureRef.current = fail;
     hls.on(Hls.Events.ERROR, (_evt, data) => {
-      if (data.fatal) fail(data.type, data.details);
+      if (data.fatal) fail(data.type, data.details, data.response?.code || data.networkDetails?.status || 0);
     });
     hls.loadSource(mediaUrl);
     hls.attachMedia(video);
@@ -517,6 +545,8 @@ export function PlayerShell({
   /** 换集：重置每集状态并切换到新 HLS 源（不重建 ArtPlayer）。 */
   const loadEpisode = (targetUrl: string, restorePosition?: number) => {
     if (!targetUrl) return;
+    directErrorRef.current = '';
+    pendingPositionRef.current = 0;
     // 未传覆盖值即清掉上一次的临时位置，避免跨集误用
     restoreOverrideRef.current = typeof restorePosition === 'number' && Number.isFinite(restorePosition)
       ? restorePosition
@@ -681,7 +711,7 @@ export function PlayerShell({
       getCurrentTime: () => {
         const current = artRef.current?.currentTime;
         return restoredRef.current && !retryingRef.current && Number.isFinite(current) && current > 0
-          ? current : positionRef.current;
+          ? current : positionRef.current || pendingPositionRef.current;
       },
       getDuration: () => {
         const duration = artRef.current?.duration;
@@ -734,7 +764,10 @@ export function PlayerShell({
       setShowPoster(false);
       // 仅在媒体真正恢复（有分片进入 buffer）后清错误遮罩：
       // 否则「视频轨挂了、音频轨先播出来」时会清掉遮罩，留下黑屏假死态
-      if (mediaHealthyRef.current) setError('');
+      if (!retryingRef.current && mediaHealthyRef.current) {
+        setError('');
+        updatePlaybackFailure(propsRef.current.episodeKey);
+      }
       reportVideoHeight();
     });
     art.on('video:error', () => {
@@ -752,7 +785,10 @@ export function PlayerShell({
         setupHls(art.video, currentMediaUrlRef.current, true);
         return;
       }
-      setError('视频播放失败，请尝试其他视频源');
+      if (!retryingRef.current && !endedRef.current) {
+        retryingRef.current = true;
+        reportFailure('视频播放失败，请尝试其他视频源');
+      }
     });
     // Safari 偶尔只触发 waiting，播放头停止后没有 fatal 回调。后台和用户暂停不计时。
     let lastMovement = Date.now();
@@ -776,6 +812,7 @@ export function PlayerShell({
         healthySinceRef.current ??= nowPlaying;
         if (nowPlaying - healthySinceRef.current >= 5) {
           recoveryRef.current?.markHealthy();
+          directErrorRef.current = '';
           healthySinceRef.current = nowPlaying;
         }
       }
@@ -1192,8 +1229,8 @@ export function PlayerShell({
         </button>
       )}
       {error && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/80">
-          <p className="text-danger text-sm">{error}</p>
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-black/90 px-4">
+          <p role="alert" className="text-danger text-sm text-center">{error}</p>
           <button className="btn-ghost text-xs" onClick={() => loadEpisode(url, positionRef.current || undefined)}>
             从当前位置重试
           </button>
